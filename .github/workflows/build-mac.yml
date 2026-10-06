@@ -45,6 +45,7 @@ jobs:
         env:
           DEVELOPER_ID: ${{ secrets.DEVELOPER_ID }}
           OUT_DIR: ${{ github.workspace }}/dmg
+          PYTHON: python
         run: |
           chmod +x build_mac.sh
           ./build_mac.sh

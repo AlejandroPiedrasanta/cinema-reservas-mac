@@ -11,10 +11,11 @@ VER=$(tr -d '[:space:]' < "$SRV/version.txt")
 ARCH=$(uname -m)                    # arm64 (Apple Silicon) | x86_64 (Intel)
 OUT="${OUT_DIR:-../../1_INSTALADOR_PARA_CLIENTES}"
 APP="Cinema Reservas.app"
+PY="${PYTHON:-python3}"
 
 rm -rf build dist
 echo "[1/4] Empaquetando app + servidor + Python (PyInstaller)…"
-python3 -m pyinstaller --noconfirm --windowed --name CinemaReservas \
+"$PY" -m PyInstaller --noconfirm --windowed --name CinemaReservas \
   --icon icon.icns --osx-bundle-identifier com.cinemaproductions.reservas \
   --paths "$SRV" --paths "$UI" --paths . \
   --hidden-import server_deps \
