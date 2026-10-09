@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import os
+import ssl
 import subprocess
 import sys
 import time
@@ -146,6 +147,25 @@ def needs_recheck() -> bool:
 
 
 # ── Gumroad ──────────────────────────────────────────────────────────────
+def _ssl_contexts() -> list:
+    """Contextos TLS a probar. En un .app de macOS (PyInstaller) Python no trae CAs del
+    sistema y urllib falla con CERTIFICATE_VERIFY_FAILED: se usa el bundle de certifi."""
+    out = []
+    try:
+        import certifi
+        out.append(ssl.create_default_context(cafile=certifi.where()))
+    except Exception:
+        pass
+    out.append(ssl.create_default_context())
+    for cafile in ("/etc/ssl/cert.pem", "/private/etc/ssl/cert.pem"):   # CAs del sistema (macOS)
+        if os.path.exists(cafile):
+            try:
+                out.append(ssl.create_default_context(cafile=cafile))
+            except Exception:
+                pass
+    return out
+
+
 def _verify(key: str, increment: bool, timeout: float = 12.0) -> tuple[int, dict]:
     cfg = _cfg()
     data = urllib.parse.urlencode({
@@ -153,15 +173,34 @@ def _verify(key: str, increment: bool, timeout: float = 12.0) -> tuple[int, dict
         "license_key": key,
         "increment_uses_count": "true" if increment else "false",
     }).encode()
-    req = urllib.request.Request(_API, data=data, headers={"User-Agent": "CinemaReservas/1"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode("utf-8", "ignore"))
-    except urllib.error.HTTPError as e:
+    last: Exception | None = None
+    for ctx in _ssl_contexts():
+        req = urllib.request.Request(_API, data=data, headers={"User-Agent": "CinemaReservas/1"})
         try:
-            return e.code, json.loads(e.read().decode("utf-8", "ignore"))
-        except Exception:
-            return e.code, {}
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                return r.status, json.loads(r.read().decode("utf-8", "ignore"))
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode("utf-8", "ignore"))
+            except Exception:
+                return e.code, {}
+        except Exception as e:      # certificado / red: probar el siguiente contexto
+            last = e
+            if not _is_cert_error(e):
+                break
+    raise last or OSError("sin conexion")
+
+
+def _is_cert_error(e: Exception) -> bool:
+    r = getattr(e, "reason", e)
+    return isinstance(r, ssl.SSLError) or "CERTIFICATE" in str(e).upper()
+
+
+def _net_reason(e: Exception, retry: bool = False) -> str:
+    if _is_cert_error(e):
+        return "No se pudo verificar el certificado seguro de Gumroad (%s)." % (getattr(e, "reason", e))
+    base = "Sin conexion a internet. Se necesita solo para activar."
+    return "Sin conexion a internet. Intentalo de nuevo." if retry else base
 
 
 def _purchase_problem(p: dict) -> str:
@@ -185,8 +224,8 @@ def activate(key: str) -> Status:
         return Status(False, "Licencias aun no configuradas (falta el product_id de Gumroad).")
     try:
         code, res = _verify(key, increment=False)
-    except Exception:
-        return Status(False, "Sin conexion a internet. Se necesita solo para activar.")
+    except Exception as e:
+        return Status(False, _net_reason(e))
     if code != 200 or not res.get("success"):
         return Status(False, "Clave no valida. Revisa que este completa y sea de Cinema Reservas.")
     p = res.get("purchase", {})
@@ -203,8 +242,8 @@ def activate(key: str) -> Status:
                                  "Escribenos para moverla a otro PC." % MAX_DEVICES)
         try:
             _verify(key, increment=True)
-        except Exception:
-            return Status(False, "Sin conexion a internet. Intentalo de nuevo.")
+        except Exception as e:
+            return Status(False, _net_reason(e, retry=True))
 
     now = int(time.time())
     rec = {"key": key, "machine": mid, "email": p.get("email", ""), "activated_at": now,
