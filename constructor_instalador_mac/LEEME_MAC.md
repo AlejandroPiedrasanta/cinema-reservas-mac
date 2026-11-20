@@ -13,7 +13,7 @@ Al abrirlo se ve una ventana con el icono y una flecha hacia **Aplicaciones** (a
 Todo va dentro del `.app` (Python, servidor, pantallas): no necesita internet para instalar.
 
 Al abrir la app por primera vez pide la **licencia** (misma pantalla que en Windows). Despues arranca
-el servidor y abre el navegador en `https://localhost:8001`.
+el servidor y abre la app en su propia ventana de Mac (WKWebView, el motor de Safari; nada que instalar).
 
 ## Donde guarda las cosas
 `~/Library/Application Support/CinemaProductions/`
@@ -50,7 +50,7 @@ Para evitarlo hay que firmar y notarizar: guarda el certificado "Developer ID Ap
 ## Archivos de esta carpeta
 | Archivo | Que hace |
 |---|---|
-| `launcher_mac.py` | La app: pide licencia, arranca el servidor (`--server`) y abre el navegador |
+| `launcher_mac.py` | La app: pide licencia, arranca el servidor (`--server`) y abre la ventana de la app. `--selftest` comprueba que la interfaz web va incluida |
 | `server_deps.py` | Lista de librerias del servidor para que PyInstaller las meta en el `.app` |
 | `build_mac.sh` | Fabrica `.app` + prueba del servidor + `.dmg` |
 | `gen_assets.py` | Genera `icon.icns` y el fondo del DMG (ya generados) |
@@ -58,4 +58,4 @@ Para evitarlo hay que firmar y notarizar: guarda el certificado "Developer ID Ap
 | `Detener Cinema Reservas.command` | Cierra el servidor en segundo plano |
 | `../.github/workflows/build-mac.yml` | Fabrica los DMG en GitHub (Apple Silicon + Intel) |
 
-Comparte con Windows: `app_servidor/` (app + `license_core.py`) y `constructor_instalador/` (`ui_common.py`, `license_ui.py`).
+Comparte con Windows: `app_servidor/` (app + `license_core.py`) y `constructor_instalador/`: interfaz web `ui_web/` + `webui.py` + `web_launcher.py` (licencia, arranque, ventana de la app) y, como respaldo si fallara, la interfaz Qt (`ui_common.py`, `license_ui.py`).

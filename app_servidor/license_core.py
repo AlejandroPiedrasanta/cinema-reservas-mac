@@ -41,6 +41,15 @@ _API = "https://api.gumroad.com/v2/licenses/verify"
 # Secreto de ofuscacion del archivo local (no es seguridad fuerte: solo evita
 # que copiar license.json a otro PC o editarlo a mano funcione).
 _SECRET = b"cinema-productions/reservas/lic/v1"
+# Licencia maestra (uso interno de Cinema Productions): entra sin Gumroad, sin
+# limite de equipos y sin revalidar. Solo se guarda el hash, no la clave.
+_MASTER_SHA256 = "0cfc0f252156f2e5bfe4a88e7f9266b7e9b22227bc5f00eb80c65bb3508e9b10"
+
+
+def is_master(key: str) -> bool:
+    norm = "".join((key or "").split()).upper().replace("-", "")
+    h = hashlib.sha256(b"cinema-master|" + norm.encode()).hexdigest()
+    return hmac.compare_digest(h, _MASTER_SHA256)
 
 
 def _cfg() -> dict:
@@ -131,6 +140,8 @@ def check_local() -> Status:
         return Status(False, "La licencia no corresponde a este equipo.")
     if d.get("revoked"):
         return Status(False, "La licencia fue revocada (reembolso o disputa).")
+    if d.get("master") and is_master(d["key"]):
+        return Status(True, "", "Licencia maestra", d["key"])
     age = (time.time() - float(d.get("last_check", d["activated_at"]))) / 86400
     if age > GRACE_DAYS:
         return Status(False, "Hace mas de %d dias que no se valida la licencia. "
@@ -141,7 +152,7 @@ def check_local() -> Status:
 
 def needs_recheck() -> bool:
     d = _load()
-    if not d:
+    if not d or d.get("master"):
         return False
     return (time.time() - float(d.get("last_check", 0))) / 86400 >= RECHECK_DAYS
 
@@ -217,7 +228,13 @@ def _purchase_problem(p: dict) -> str:
 
 def activate(key: str) -> Status:
     """Activa `key` en este equipo. Devuelve Status(valid, reason)."""
-    key = (key or "").strip()
+    key = (key or "").strip().strip('"\'')
+    if is_master(key):
+        mid, now = machine_id(), int(time.time())
+        rec = {"key": key, "machine": mid, "email": "Licencia maestra", "activated_at": now,
+               "last_check": now, "sig": _sign(key, mid, now), "revoked": False, "master": True}
+        license_path().write_text(json.dumps(rec), encoding="utf-8")
+        return Status(True, "", rec["email"], key)
     if len(key) < 16:
         return Status(False, "Pega la clave completa que te llego por correo.")
     if _cfg()["product_id"].startswith("REEMPLAZAR"):
@@ -255,7 +272,7 @@ def activate(key: str) -> Status:
 def recheck_online() -> None:
     """Revalida en segundo plano. Sin red no hace nada (la gracia sigue corriendo)."""
     d = _load()
-    if not d or _cfg()["product_id"].startswith("REEMPLAZAR"):
+    if not d or d.get("master") or _cfg()["product_id"].startswith("REEMPLAZAR"):
         return
     try:
         code, res = _verify(d["key"], increment=False, timeout=8)

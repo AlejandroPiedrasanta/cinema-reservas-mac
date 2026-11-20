@@ -189,9 +189,14 @@ class LicenseDialog(Frameless):
     def _go(self):
         if self._worker is not None:
             return
+        if not self.edit.text().strip():
+            self._flash("Escribe o pega tu clave de licencia.")
+            self.edit.setFocus()
+            return
+        self.edit.setEnabled(False)
         self.btn.setEnabled(False)
         self.btn.setText("   Verificando…")
-        self._flash("Conectando con Gumroad…", "#a7acc2")
+        self._flash("Verificando licencia…", "#a7acc2")
         self._worker = _Worker(self.edit.text())
         self._worker.done.connect(self._finished)
         self._worker.start()
@@ -199,13 +204,20 @@ class LicenseDialog(Frameless):
     def _finished(self, st):
         self._worker = None
         self.btn.setEnabled(True)
+        self.edit.setEnabled(True)
         self.btn.setText("   Activar licencia")
         if st.valid:
             self._ok = True
-            self._flash("✓  Licencia activada. ¡Gracias por tu compra!", "#7be3b0")
+            self.btn.setEnabled(False)
+            self.edit.setEnabled(False)
+            done = ("✓  Licencia maestra activada. Bienvenido." if st.email == "Licencia maestra"
+                    else "✓  Licencia activada. ¡Gracias por tu compra!")
+            self._flash(done, "#7be3b0")
             QTimer.singleShot(900, self._accept)
         else:
             self._flash(st.reason or "No se pudo activar.")
+            self.edit.setFocus()
+            self.edit.selectAll()
 
     def _accept(self):
         self.activated.emit()

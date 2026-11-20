@@ -75,14 +75,9 @@ DEFAULT_GITHUB_REPO = "https://github.com/AlejandroPiedrasanta/RESERVA-DE-EVENTO
 DEFAULT_GITHUB_BRANCH = "main"
 
 # ── Conexiones MongoDB "de fábrica" que vienen con el ejecutable de escritorio ─
-FACTORY_SAVED_CONNECTIONS = [
-    {
-        "name": "MongoDB Atlas (por defecto)",
-        "url": "mongodb+srv://reu1:cinemaproductions@cluster0.ozg25wu.mongodb.net/?appName=Cluster0",
-        "color": "emerald",
-        "factory": True,
-    },
-]
+# Vacio a proposito en la version que se vende: cada cliente usa su base local (o conecta
+# su propio MongoDB desde Ajustes). Nunca incluir aqui credenciales propias: el codigo es publico.
+FACTORY_SAVED_CONNECTIONS = []
 
 _DEFAULT_AI_CONTEXT = (
     "# Contexto — Cinema Productions (App de escritorio independiente)\n\n"
@@ -1455,6 +1450,9 @@ async def _fetch_github_version() -> dict:
         }
 
     result = {"version": "", "source": "github", "notes": ""}
+    if _is_managed_install():                 # instalador con licencia: releases publicas
+        rel = await _find_managed_release()
+        return {"version": rel.get("version", ""), "source": "github_release", "notes": rel.get("page", "")}
     try:
         cfg = await _get_github_cfg()
         repo_url = cfg.get("repo_url") or DEFAULT_GITHUB_REPO
@@ -1533,6 +1531,156 @@ async def _fetch_github_version() -> dict:
     return result
 
 
+# ── Actualizaciones de la instalacion gestionada (instalador con licencia) ──────
+# Las versiones nuevas se publican como Releases en un repo publico:
+#   Windows -> CinemaReservas-X.Y.Z-Setup.exe
+#   macOS   -> CinemaReservas-X.Y.Z-arm64.dmg / CinemaReservas-X.Y.Z-x86_64.dmg
+# La app descarga el instalador de su sistema y lo abre (los datos se conservan).
+MANAGED_UPDATE_REPO = (os.environ.get("CP_UPDATE_REPO")
+                       or "https://github.com/AlejandroPiedrasanta/cinema-reservas-releases")
+
+
+def _is_managed_install() -> bool:
+    return os.environ.get("CP_MANAGED_INSTALL") == "1"
+
+
+def _managed_asset_ok(name: str) -> bool:
+    import platform
+    name = name or ""
+    if not name.startswith("CinemaReservas-"):
+        return False
+    if sys.platform == "win32":
+        return name.endswith("-Setup.exe")
+    if sys.platform == "darwin":
+        arch = "arm64" if (platform.machine() or "").lower() in ("arm64", "aarch64") else "x86_64"
+        return name.endswith("-%s.dmg" % arch)
+    return False
+
+
+def _managed_ssl_ctx():
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+async def _find_managed_release() -> dict:
+    """Release publicado (no borrador ni prerelease) con la version mas alta que
+    tenga el instalador de este sistema: {version, name, url, size, page}."""
+    import urllib.request
+    owner, repo = _parse_github_url(MANAGED_UPDATE_REPO)
+    if not owner or not repo:
+        return {}
+
+    def _get():
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=20",
+            headers={"User-Agent": "cinema-reservas", "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=12, context=_managed_ssl_ctx()) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    try:
+        releases = await asyncio.to_thread(_get)
+    except Exception as e:
+        logger.warning(f"No se pudieron consultar las actualizaciones ({MANAGED_UPDATE_REPO}): {e}")
+        return {}
+    best = {}
+    for rel in releases if isinstance(releases, list) else []:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        key = _semver_key(rel.get("tag_name") or "")
+        if key == (-1,):
+            continue
+        for a in rel.get("assets") or []:
+            if _managed_asset_ok(a.get("name")) and a.get("browser_download_url"):
+                if not best or key > best["_key"]:
+                    best = {"_key": key, "version": (rel.get("tag_name") or "").lstrip("v"),
+                            "name": a["name"], "url": a["browser_download_url"],
+                            "size": a.get("size", 0), "page": rel.get("html_url", "")}
+                break
+    return {k: v for k, v in best.items() if not k.startswith("_")}
+
+
+async def _check_managed_update():
+    global _update_status
+    rel = await _find_managed_release()
+    v = rel.get("version", "")
+    _update_status = {
+        "checked": True, "has_update": bool(v) and _is_newer(v, _local_version),
+        "remote_version": v, "local_version": _local_version, "github_version": v,
+        "source": "github_release", "filename": rel.get("name", ""), "notes": rel.get("page", ""),
+        "file_size": rel.get("size", 0), "download_url": rel.get("url", ""), "asset_pending": False,
+    }
+
+
+async def _apply_managed_update(force: bool = False, dry_run: bool = False) -> dict:
+    """Descarga el instalador nuevo y lo abre. Windows: el instalador cierra la app,
+    reemplaza el programa y conserva reservas y respaldos. macOS: abre el .dmg."""
+    import tempfile
+    import urllib.request
+    rel = await _find_managed_release()
+    if not rel:
+        raise HTTPException(status_code=404,
+                            detail="No hay instaladores publicados todavía en " + MANAGED_UPDATE_REPO)
+    new_v = rel["version"]
+    if not force and not _is_newer(new_v, _local_version):
+        return {"success": True, "restarted": False, "old_version": _local_version,
+                "new_version": new_v, "message": "Ya tienes la última versión"}
+
+    folder = Path(tempfile.gettempdir()) / "CinemaReservasUpdate"
+    folder.mkdir(parents=True, exist_ok=True)
+    dest, part = folder / rel["name"], folder / (rel["name"] + ".part")
+    _reset_update_progress(rel["name"], rel.get("size", 0))
+
+    def _download():
+        req = urllib.request.Request(rel["url"], headers={"User-Agent": "cinema-reservas"})
+        with urllib.request.urlopen(req, timeout=900, context=_managed_ssl_ctx()) as resp, open(part, "wb") as f:
+            total = int(resp.headers.get("Content-Length") or rel.get("size") or 0)
+            done = 0
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                _set_update_progress(downloaded=done, total=total, stage="downloading")
+        os.replace(part, dest)
+
+    try:
+        await asyncio.to_thread(_download)
+        with open(dest, "rb") as fh:
+            head = fh.read(2)
+        if dest.stat().st_size < 5_000_000 or (sys.platform == "win32" and head != b"MZ"):
+            raise ValueError("el archivo descargado no es un instalador válido")
+    except Exception as e:
+        _set_update_progress(stage="error", error=str(e))
+        raise HTTPException(status_code=502, detail=f"No se pudo descargar la actualización: {e}")
+
+    if dry_run:
+        _set_update_progress(stage="done")
+        return {"success": True, "restarted": False, "dry_run": True, "new_version": new_v,
+                "path": str(dest), "message": "Descarga verificada (prueba, no se abrió)"}
+
+    _set_update_progress(stage="installing")
+    if sys.platform == "win32":
+        flags = 0x00000008 | 0x00000200            # DETACHED_PROCESS | NEW_PROCESS_GROUP
+        try:
+            subprocess.Popen([str(dest)], cwd=str(folder), creationflags=flags | 0x01000000)
+        except OSError:
+            subprocess.Popen([str(dest)], cwd=str(folder), creationflags=flags)
+        msg = ("Se abrió el instalador de la versión %s. Pulsa «Instalar»: tus reservas y "
+               "respaldos se conservan." % new_v)
+    else:
+        subprocess.Popen(["open", str(dest)])
+        msg = ("Se abrió la versión %s. Cierra Cinema Reservas y arrastra la app nueva a "
+               "Aplicaciones (reemplazar). Tus datos se conservan." % new_v)
+    _set_update_progress(stage="done")
+    return {"success": True, "restarted": False, "old_version": _local_version,
+            "new_version": new_v, "message": msg}
+
+
 async def _check_for_updates():
     """
     Verifica si hay una versión nueva. Combina TRES fuentes con reglas de
@@ -1550,6 +1698,9 @@ async def _check_for_updates():
     x86 / Linux ARM / macOS) que publican al mismo tag en momentos distintos.
     """
     global _update_status
+    if _is_managed_install():                 # instalador con licencia: repo publico de releases
+        await _check_managed_update()
+        return
     try:
         # 1) MongoDB (paquete de actualización, si existe)
         mongo_status = {"has_update": False, "remote_version": "", "filename": "",
@@ -3031,10 +3182,10 @@ async def apply_update_and_restart(payload: dict = Body(default={})):
     # Binario compilado (.exe / ejecutable): reemplazar el propio binario desde
     # GitHub Releases en lugar de descomprimir código fuente encima (que no
     # actualiza nada y arruina la instalación).
-    # Instalacion gestionada por el instalador (licencia): las actualizaciones llegan
-    # como instalador nuevo. Actualizar desde el repo sobrescribiria app.py (licencia).
-    if os.environ.get("CP_MANAGED_INSTALL") == "1":
-        raise HTTPException(status_code=409, detail="Las actualizaciones se entregan con un instalador nuevo de Cinema Productions.")
+    # Instalacion gestionada por el instalador (licencia): se descarga y abre el
+    # instalador nuevo del repo publico de releases (no se toca app.py ni la licencia).
+    if _is_managed_install():
+        return await _apply_managed_update(force=force, dry_run=dry_run)
 
     if getattr(sys, 'frozen', False):
         return await _apply_binary_update_frozen(dry_run=dry_run, force=force)
@@ -3494,6 +3645,19 @@ async def save_github_config(payload: dict = Body(...)):
 async def check_github_updates():
     """Solo informativo en escritorio: revisa si hay commits nuevos en el repo."""
     import httpx
+    if _is_managed_install():                 # instalador con licencia: releases publicas
+        rel = await _find_managed_release()
+        v = rel.get("version", "")
+        has = bool(v) and _is_newer(v, _local_version)
+        return {
+            "has_updates": has, "is_desktop": True, "remote_sha": "", "remote_sha_short": "",
+            "local_sha": "", "local_sha_short": "", "local_version": _local_version,
+            "remote_version": v, "branch": "releases", "commits_ahead": 1 if has else 0,
+            "commits": ([{"sha": "v" + v, "full_sha": "", "message": "Cinema Reservas v%s" % v,
+                          "author": "Cinema Productions", "date": "", "url": rel.get("page", "")}]
+                        if has else []),
+            "repo_url": MANAGED_UPDATE_REPO,
+        }
     cfg = await _get_github_cfg()
     repo_url = cfg.get("repo_url") or DEFAULT_GITHUB_REPO
     branch = cfg.get("branch") or DEFAULT_GITHUB_BRANCH
@@ -3619,10 +3783,10 @@ async def apply_github_update(payload: dict = Body(default={})):
     # código fuente encima (el código vive dentro del binario, así que "no
     # recibe la actualización" y la instalación queda inconsistente). Se
     # descarga y reemplaza el binario desde GitHub Releases.
-    # Instalacion gestionada por el instalador (licencia): las actualizaciones llegan
-    # como instalador nuevo. Actualizar desde el repo sobrescribiria app.py (licencia).
-    if os.environ.get("CP_MANAGED_INSTALL") == "1":
-        raise HTTPException(status_code=409, detail="Las actualizaciones se entregan con un instalador nuevo de Cinema Productions.")
+    # Instalacion gestionada por el instalador (licencia): se descarga y abre el
+    # instalador nuevo del repo publico de releases (no se toca app.py ni la licencia).
+    if _is_managed_install():
+        return await _apply_managed_update(force=bool(payload.get("force", False)), dry_run=dry_run)
 
     if getattr(sys, 'frozen', False):
         return await _apply_binary_update_frozen(

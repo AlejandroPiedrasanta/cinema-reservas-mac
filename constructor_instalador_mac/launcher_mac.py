@@ -1,9 +1,13 @@
-"""Cinema Reservas.app (macOS): licencia -> arranque del servidor -> navegador.
+"""Cinema Reservas.app (macOS): licencia -> arranque del servidor -> ventana de la app.
 
-Un solo ejecutable con tres modos:
+Interfaz: la misma web que en Windows (ui_web + web_launcher.py) sobre WKWebView (Safari),
+y la app se abre en su propia ventana de Mac. Si eso falla, vuelve a Qt + navegador.
+
+Un solo ejecutable con cuatro modos:
   CinemaReservas             abre la app (pide licencia si falta)
   CinemaReservas --server    corre el servidor (app.py) dentro de este mismo ejecutable
   CinemaReservas --stop      cierra el servidor local
+  CinemaReservas --selftest  comprueba que la interfaz web va incluida (lo usa build_mac.sh)
 
 Los datos del cliente viven FUERA del .app, en
   ~/Library/Application Support/CinemaProductions/app
@@ -88,7 +92,78 @@ def stop_server() -> None:
     subprocess.run("lsof -ti tcp:%d | xargs kill 2>/dev/null" % PORT, shell=True, check=False)
 
 
-# ── GUI ──────────────────────────────────────────────────────────────
+def start_server(ui) -> None:
+    """Arranca el servidor y avisa a la interfaz: ui.status(pct, titulo, detalle),
+    ui.failed(titulo, detalle), ui.done() y, si existe, ui.open(url) (ventana propia)."""
+    try:
+        ensure_app_files()
+    except Exception as e:
+        ui.failed("No se pudo preparar la app", str(e))
+        return
+    ui.status(55, "Iniciando servidor…", "app.py")
+    log = open(APP_DIR / "server_log.txt", "w", encoding="utf-8", errors="ignore")
+    proc = subprocess.Popen([sys.executable, "--server"], cwd=str(APP_DIR), stdout=log,
+                            stderr=subprocess.STDOUT, start_new_session=True,
+                            env={**os.environ, "CP_NO_BROWSER": "1", "CP_MANAGED_INSTALL": "1"})
+    for i in range(120):
+        if port_open():
+            url = base_url()
+            opener = getattr(ui, "open", None)
+            ui.status(100, "Abriendo Cinema Reservas…" if opener else "Abriendo en tu navegador…", url)
+            time.sleep(0.2)
+            (opener or webbrowser.open)(url)
+            ui.status(100, "Cinema Reservas esta corriendo", "Puedes cerrar esta ventana")
+            ui.done()
+            return
+        if proc.poll() is not None:
+            tail = ""
+            try:
+                tail = (APP_DIR / "server_log.txt").read_text(encoding="utf-8", errors="ignore")[-400:]
+            except Exception:
+                pass
+            if proc.returncode == 3:
+                ui.failed("Licencia no valida", "Abre Cinema Reservas de nuevo para activarla.")
+            else:
+                ui.failed("El servidor se cerro al iniciar", tail or "Revisa server_log.txt")
+            return
+        ui.status(55 + i * 0.35, "", "esperando servidor (%ds)" % (i // 3 + 1))
+        time.sleep(0.33)
+    ui.failed("El servidor no respondio", "Revisa server_log.txt (¿puerto %d ocupado?)" % PORT)
+
+
+# ── interfaz web (WKWebView) ─────────────────────────────────────────
+def web_gui() -> int | None:
+    """Flujo web comun con Windows. Devuelve None si no se puede usar (-> Qt)."""
+    sys.path.insert(0, str(BUNDLE))
+    try:
+        import webui
+        if not webui.available():
+            return None
+        import license_core as lic
+        import web_launcher
+    except Exception:
+        return None
+    if port_open():                                   # ya esta corriendo: abrir ventana
+        return web_launcher.open_running(base_url(), stop_server)
+    st = lic.check_local()
+    if st.valid and lic.needs_recheck():
+        threading.Thread(target=lic.recheck_online, daemon=True).start()
+    return web_launcher.run("splash" if st.valid else "license", st.reason if st.key else "",
+                            version=version, start_server=start_server, stop_server=stop_server)
+
+
+def selftest() -> int:
+    sys.path.insert(0, str(BUNDLE))
+    import license_core  # noqa: F401
+    import webui
+    import webview  # noqa: F401
+    import webview.platforms.cocoa  # noqa: F401
+    ok = webui.available() and (BUNDLE / "ui_web" / "app.css").exists()
+    print("interfaz web:", "OK" if ok else "FALTA")
+    return 0 if ok else 1
+
+
+# ── GUI Qt (respaldo) ────────────────────────────────────────────────
 def gui() -> int:
     sys.path.insert(0, str(BUNDLE))
     from PySide6.QtCore import QRectF, Qt, QTimer, Signal
@@ -173,41 +248,6 @@ def gui() -> int:
             self.shown += (self.pct - self.shown) * 0.15
             self.update()
 
-    def start_server(splash: Splash) -> None:
-        try:
-            ensure_app_files()
-        except Exception as e:
-            splash.failed.emit("No se pudo preparar la app", str(e))
-            return
-        splash.status.emit(55, "Iniciando servidor…", "app.py")
-        log = open(APP_DIR / "server_log.txt", "w", encoding="utf-8", errors="ignore")
-        proc = subprocess.Popen([sys.executable, "--server"], cwd=str(APP_DIR), stdout=log,
-                                stderr=subprocess.STDOUT, start_new_session=True,
-                                env={**os.environ, "CP_NO_BROWSER": "1", "CP_MANAGED_INSTALL": "1"})
-        for i in range(120):
-            if port_open():
-                url = base_url()
-                splash.status.emit(100, "Abriendo en tu navegador…", url)
-                time.sleep(0.2)
-                webbrowser.open(url)
-                splash.status.emit(100, "Cinema Reservas esta corriendo", "Puedes cerrar esta ventana")
-                splash.done.emit()
-                return
-            if proc.poll() is not None:
-                tail = ""
-                try:
-                    tail = (APP_DIR / "server_log.txt").read_text(encoding="utf-8", errors="ignore")[-400:]
-                except Exception:
-                    pass
-                if proc.returncode == 3:
-                    splash.failed.emit("Licencia no valida", "Abre Cinema Reservas de nuevo para activarla.")
-                else:
-                    splash.failed.emit("El servidor se cerro al iniciar", tail or "Revisa server_log.txt")
-                return
-            splash.status.emit(55 + i * 0.35, "", "esperando servidor (%ds)" % (i // 3 + 1))
-            time.sleep(0.33)
-        splash.failed.emit("El servidor no respondio", "Revisa server_log.txt (¿puerto %d ocupado?)" % PORT)
-
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     if port_open():                                   # ya esta corriendo: solo abrir
@@ -221,15 +261,17 @@ def gui() -> int:
     elif lic.needs_recheck():
         threading.Thread(target=lic.recheck_online, daemon=True).start()
 
+    from types import SimpleNamespace
     splash = Splash()
     splash.show()
+    ui = SimpleNamespace(status=splash.status.emit, failed=splash.failed.emit, done=splash.done.emit)
 
     def go():
         splash.retry.hide()
         splash.bad = False
         splash.pct = splash.shown = 0
-        splash.status.emit(20, "Preparando…", "")
-        threading.Thread(target=start_server, args=(splash,), daemon=True).start()
+        ui.status(20, "Preparando…", "")
+        threading.Thread(target=start_server, args=(ui,), daemon=True).start()
 
     splash.retry.clicked.connect(go)
     splash.done.connect(lambda: QTimer.singleShot(1500, app.quit))
@@ -245,6 +287,15 @@ def main() -> int:
     if arg == "--stop":
         stop_server()
         return 0
+    if arg == "--selftest":
+        return selftest()
+    try:
+        r = web_gui()
+        if r is not None:
+            return r
+    except Exception:
+        import traceback
+        traceback.print_exc()                         # error en la interfaz web: Qt de respaldo
     return gui()
 
 

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Fabrica "Cinema Reservas.app" y CinemaReservas-<version>-<arquitectura>.dmg  (SOLO en macOS).
-# Requisitos (una vez):  brew install create-dmg  &&  python3 -m pip install PySide6 pyinstaller -r ../app_servidor/requirements.txt
+# Requisitos (una vez):  brew install create-dmg  &&  python3 -m pip install PySide6 pyinstaller pywebview -r ../app_servidor/requirements.txt
+# Interfaz: la misma web de Windows (../constructor_instalador/ui_web) sobre WKWebView (Safari).
 # Uso:  ./build_mac.sh
 # Firma (opcional, si tienes Apple Developer ID):  DEVELOPER_ID="Developer ID Application: Tu Nombre (TEAMID)" ./build_mac.sh
 set -euo pipefail
@@ -14,11 +15,16 @@ APP="Cinema Reservas.app"
 PY="${PYTHON:-python3}"
 
 rm -rf build dist
+"$PY" -m pip install -q pywebview        # interfaz web (por si el workflow no lo instala)
+cp "$SRV/build/logo.png" "$UI/ui_web/logo.png"
 echo "[1/4] Empaquetando app + servidor + Python (PyInstaller)…"
 "$PY" -m PyInstaller --noconfirm --windowed --name CinemaReservas \
   --icon icon.icns --osx-bundle-identifier com.cinemaproductions.reservas \
   --paths "$SRV" --paths "$UI" --paths . \
-  --hidden-import server_deps \
+  --hidden-import server_deps --hidden-import webui --hidden-import web_launcher \
+  --hidden-import webview.platforms.cocoa --collect-data webview \
+  --add-data "$UI/ui_web/index.html:ui_web" --add-data "$UI/ui_web/app.css:ui_web" \
+  --add-data "$UI/ui_web/logo.png:ui_web" \
   --collect-submodules uvicorn --collect-submodules mongomock_motor --collect-submodules motor \
   --collect-submodules pymongo --collect-submodules dns --collect-data certifi --collect-data tzdata \
   --add-data "$SRV/build:build" --add-data "$SRV/themes:themes" --add-data "$SRV/version.txt:." \
@@ -36,7 +42,8 @@ else
   codesign --force --deep --sign - "dist/$APP"      # firma ad-hoc (sin cuenta Apple): ver LEEME_MAC.md
 fi
 
-echo "[3/4] Prueba rapida del servidor empaquetado…"
+echo "[3/4] Prueba rapida de la interfaz web y del servidor empaquetados…"
+"dist/$APP/Contents/MacOS/CinemaReservas" --selftest || { echo "FALTA la interfaz web en el .app"; exit 1; }
 CP_DEV_NO_LICENSE=1 CP_NO_BROWSER=1 "dist/$APP/Contents/MacOS/CinemaReservas" --server >/tmp/cr_smoke.log 2>&1 &
 PID=$!
 OK=0
